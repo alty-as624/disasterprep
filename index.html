@@ -39,7 +39,7 @@
 <body>
 <header>
   <h1>防災物資</h1>
-  <p class="sub">清單存在呢部電話。冇網都可以睇同改。有網先可以查新 barcode 嘅名。</p>
+  <p class="sub">清單存在呢部電話。冇網都可以睇同改。有網會同家人同步，亦可以查新 barcode 嘅名。</p>
 </header>
 <main>
   <section class="card">
@@ -58,8 +58,8 @@
     <input id="qty" type="number" min="0" step="1" value="1">
     <label for="place">位置</label>
     <select id="place">
-      <option>屋企</option>
-      <option>對面屋</option>
+      <option>27WW</option>
+      <option>33WW</option>
     </select>
     <label for="dateType">日期類型</label>
     <select id="dateType">
@@ -92,7 +92,20 @@
       <button id="importBtn" class="secondary" type="button">匯入備份</button>
     </div>
     <input id="importFile" type="file" accept="application/json" hidden>
-    <p class="status">備份係一個檔案，可以存入電話或者 OneDrive。Notion 備份要有網，而且唔會由呢個頁自動寫入。</p>
+    <p class="status">備份係一個檔案，可以存入電話或者 OneDrive。有網就會同家人嘅清單合併，唔會整份覆蓋。</p>
+  </section>
+
+  <section class="card">
+    <label for="syncUrl">同步網址</label>
+    <input id="syncUrl" type="text" inputmode="url" autocomplete="off" spellcheck="false">
+    <label for="familyCode">家庭密碼</label>
+    <input id="familyCode" type="password" autocomplete="off">
+    <div class="row" style="margin-top:12px">
+      <button id="saveSyncBtn" type="button">儲存同步設定</button>
+      <button id="syncBtn" class="secondary" type="button">立即同步</button>
+    </div>
+    <p id="syncStatus" class="status"></p>
+    <p class="status">同步網址平常唔使改。填一次家庭密碼，再用主畫面圖示打開。</p>
   </section>
 </main>
 <script>
@@ -104,10 +117,18 @@ const WASM_B64 = 'AGFzbQEAAAAB9gM9YAN/f38Bf2ABfwBgAn9/AGACf38Bf2ADf39/AGABfwF/YA
 <script>
 const STORE = "emergency-supplies-v1";
 const NAMES = "emergency-supplies-names-v1";
+const SYNC_URL_KEY = "emergency-supplies-sync-url";
+const SYNC_CODE_KEY = "emergency-supplies-family-code";
+const DEFAULT_SYNC_URL = "/api/sync";
+const PLACE_MAP = { "屋企": "27WW", "對面屋": "33WW" };
 let editingId = null;
 let filter = "all";
 let stream = null;
 let scanTimer = null;
+let syncing = false;
+let syncAgain = false;
+let syncTimer = null;
+let syncChain = 0;
 
 const $ = (id) => document.getElementById(id);
 
@@ -134,9 +155,55 @@ function daysUntil(iso) {
   const [y,m,d] = iso.split("-").map(Number);
   return Math.round((new Date(y, m-1, d) - today()) / 86400000);
 }
+function timeOf(value) {
+  const t = Date.parse(value || "");
+  return Number.isFinite(t) ? t : 0;
+}
+function isNewer(a, b) { return timeOf(a) > timeOf(b); }
+
+function normalizeStoredItems(items) {
+  let changed = false;
+  const now = new Date().toISOString();
+  const next = (items || []).map((it) => {
+    if (!it || typeof it !== "object") return it;
+    const copy = { ...it };
+    let itemChanged = false;
+    if (!copy.id) { copy.id = uid(); itemChanged = true; }
+    if (Object.prototype.hasOwnProperty.call(PLACE_MAP, copy.place)) {
+      copy.place = PLACE_MAP[copy.place];
+      itemChanged = true;
+    }
+    if (itemChanged || !copy.updatedAt) {
+      copy.updatedAt = now;
+      itemChanged = true;
+    }
+    if (itemChanged) changed = true;
+    return itemChanged ? copy : it;
+  });
+  return { items: next, changed };
+}
+
+function mergeItems(local, incoming) {
+  const map = new Map();
+  for (const it of local || []) {
+    if (it && it.id) map.set(String(it.id), it);
+  }
+  for (const it of incoming || []) {
+    if (!it || it.id == null || String(it.id) === "") continue;
+    const id = String(it.id);
+    const cur = map.get(id);
+    if (!cur || isNewer(it.updatedAt, cur.updatedAt)) map.set(id, { ...it, id });
+  }
+  return [...map.values()];
+}
+
+function prepareLocal() {
+  const normalized = normalizeStoredItems(loadItems());
+  if (normalized.changed) saveItems(normalized.items);
+}
 
 function render() {
-  const items = loadItems().slice().sort((a,b) => (a.expiry || "9999").localeCompare(b.expiry || "9999"));
+  const items = loadItems().filter((it) => it && !it.deleted).slice().sort((a,b) => (a.expiry || "9999").localeCompare(b.expiry || "9999"));
   const box = $("list");
   box.innerHTML = "";
   const shown = items.filter((it) => {
@@ -172,9 +239,10 @@ function render() {
     del.textContent = "刪";
     del.onclick = () => {
       if (!confirm("刪除「" + (it.name || "呢項") + "」？")) return;
-      saveItems(loadItems().filter((x) => x.id !== it.id));
+      const now = new Date().toISOString();
+      saveItems(loadItems().map((x) => x.id === it.id ? { ...x, deleted: true, updatedAt: now } : x));
       if (editingId === it.id) resetForm();
-      render();
+      afterLocalEdit();
     };
     row.lastElementChild.append(edit, del);
     box.append(row);
@@ -186,7 +254,7 @@ function fillForm(it) {
   $("barcode").value = it.barcode || "";
   $("name").value = it.name || "";
   $("qty").value = it.qty ?? 1;
-  $("place").value = it.place || "屋企";
+  $("place").value = it.place || "27WW";
   $("dateType").value = it.dateType || "Best before";
   $("expiry").value = it.expiry || "";
   $("note").value = it.note || "";
@@ -198,12 +266,22 @@ function resetForm() {
   $("barcode").value = "";
   $("name").value = "";
   $("qty").value = "1";
-  $("place").value = "屋企";
+  $("place").value = "27WW";
   $("dateType").value = "Best before";
   $("expiry").value = "";
   $("note").value = "";
   $("saveBtn").textContent = "儲存";
   $("formStatus").textContent = "";
+}
+
+function afterLocalEdit() {
+  render();
+  if (!syncConfigured()) return;
+  if (!navigator.onLine) {
+    $("syncStatus").textContent = "離線，稍後同步";
+    return;
+  }
+  scheduleSync();
 }
 
 $("saveBtn").onclick = () => {
@@ -219,7 +297,8 @@ $("saveBtn").onclick = () => {
     dateType: $("dateType").value,
     expiry: $("expiry").value,
     note: $("note").value.trim(),
-    updatedAt: new Date().toISOString()
+    updatedAt: new Date().toISOString(),
+    deleted: false
   };
   const items = loadItems().filter((x) => x.id !== item.id);
   items.push(item);
@@ -227,7 +306,7 @@ $("saveBtn").onclick = () => {
   saveName(barcode, item.name);
   resetForm();
   $("formStatus").textContent = "已儲存在呢部電話。";
-  render();
+  afterLocalEdit();
 };
 $("clearBtn").onclick = resetForm;
 
@@ -374,19 +453,185 @@ $("importFile").onchange = async () => {
   try {
     const data = JSON.parse(await file.text());
     if (!Array.isArray(data.items)) throw new Error("bad");
-    saveItems(data.items);
-    if (data.names) localStorage.setItem(NAMES, JSON.stringify(data.names));
-    render();
+    const merged = normalizeStoredItems(mergeItems(loadItems(), data.items)).items;
+    saveItems(merged);
+    if (data.names && typeof data.names === "object") {
+      const names = loadNames();
+      Object.keys(data.names).forEach((key) => {
+        if (key && data.names[key]) names[key] = data.names[key];
+      });
+      localStorage.setItem(NAMES, JSON.stringify(names));
+    }
     $("formStatus").textContent = "已匯入備份。";
+    afterLocalEdit();
   } catch {
     $("formStatus").textContent = "呢個檔案唔係防災物資備份。";
   }
   $("importFile").value = "";
 };
 
+function loadSyncSettings() {
+  return {
+    url: localStorage.getItem(SYNC_URL_KEY) || "",
+    code: localStorage.getItem(SYNC_CODE_KEY) || ""
+  };
+}
+function syncConfigured() {
+  const settings = loadSyncSettings();
+  return Boolean(settings.url && settings.code);
+}
+function validSyncUrl(url) {
+  if (typeof url === "string" && url.startsWith("/") && !url.startsWith("//") && !/\s/.test(url)) return true;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch { return false; }
+}
+function saveSyncSettingsFromForm() {
+  const url = ($("syncUrl").value || "").trim() || DEFAULT_SYNC_URL;
+  const code = $("familyCode").value || "";
+  if (!validSyncUrl(url)) {
+    $("syncStatus").textContent = "同步失敗：同步網址唔正確。";
+    return false;
+  }
+  if (code && !/^[\x21-\x7E]+$/.test(code)) {
+    $("syncStatus").textContent = "同步失敗：家庭密碼只可以用英文字母同數字。";
+    return false;
+  }
+  localStorage.setItem(SYNC_URL_KEY, url);
+  localStorage.setItem(SYNC_CODE_KEY, code);
+  $("syncUrl").value = url;
+  return true;
+}
+function stamp(items) {
+  return JSON.stringify((items || []).map((it) => ({
+    id: it.id,
+    updatedAt: it.updatedAt,
+    deleted: !!it.deleted,
+    qty: it.qty,
+    place: it.place,
+    name: it.name,
+    barcode: it.barcode,
+    expiry: it.expiry,
+    dateType: it.dateType,
+    note: it.note
+  })).sort((a, b) => String(a.id).localeCompare(String(b.id))));
+}
+function formatSyncTime(date) {
+  return date.toLocaleString("zh-HK", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+}
+function syncFailure(error) {
+  const msg = error && error.message ? error.message : "";
+  if (/failed to fetch|networkerror|load failed/i.test(msg)) return "連唔到同步伺服器";
+  return msg || "連唔到同步伺服器";
+}
+function scheduleSync() {
+  if (!syncConfigured()) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => { syncChain = 0; syncNow(); }, 4000);
+}
+function rememberNames(items) {
+  items.forEach((it) => {
+    if (it && !it.deleted && it.barcode && it.name) saveName(it.barcode, it.name);
+  });
+}
+async function syncNow() {
+  if (!syncConfigured()) {
+    $("syncStatus").textContent = "未設定同步。資料只留喺呢部電話。";
+    return;
+  }
+  if (!navigator.onLine) {
+    $("syncStatus").textContent = "離線，稍後同步";
+    return;
+  }
+  if (syncing) { syncAgain = true; return; }
+  syncing = true;
+  try {
+    while (syncChain <= 20) {
+      syncAgain = false;
+      const settings = loadSyncSettings();
+      const payload = loadItems();
+      const sentStamp = stamp(payload);
+      $("syncStatus").textContent = "同步緊…";
+      const res = await fetch(settings.url, {
+        method: "POST",
+        cache: "no-store",
+        mode: "cors",
+        credentials: "omit",
+        headers: {
+          "Content-Type": "application/json",
+          "x-family-code": settings.code
+        },
+        body: JSON.stringify({ items: payload })
+      });
+      if (res.status === 401) throw new Error("密碼唔啱");
+      if (!res.ok) {
+        let reason = "伺服器錯誤 " + res.status;
+        try {
+          const err = await res.json();
+          if (err && err.error) reason = String(err.error).slice(0, 80);
+        } catch (parseError) {}
+        throw new Error(reason);
+      }
+      const data = await res.json();
+      const incoming = Array.isArray(data) ? data : (data && data.items) || [];
+      const merged = normalizeStoredItems(mergeItems(loadItems(), incoming)).items;
+      rememberNames(merged);
+      saveItems(merged);
+      render();
+      if ((data && data.incomplete) || stamp(loadItems()) !== sentStamp || syncAgain) {
+        syncChain += 1;
+        if (syncChain > 20) {
+          $("syncStatus").textContent = "同步未完成，請再按「立即同步」。";
+          return;
+        }
+        continue;
+      }
+      syncChain = 0;
+      $("syncStatus").textContent = "已同步 " + formatSyncTime(new Date());
+      return;
+    }
+  } catch (error) {
+    if (!navigator.onLine) $("syncStatus").textContent = "離線，稍後同步";
+    else $("syncStatus").textContent = "同步失敗：" + syncFailure(error);
+  } finally {
+    syncing = false;
+    if (syncAgain) {
+      syncAgain = false;
+      syncNow();
+    }
+  }
+}
+
+function initSyncForm() {
+  $("syncUrl").value = localStorage.getItem(SYNC_URL_KEY) || DEFAULT_SYNC_URL;
+  $("familyCode").value = localStorage.getItem(SYNC_CODE_KEY) || "";
+  $("saveSyncBtn").onclick = () => {
+    if (saveSyncSettingsFromForm()) $("syncStatus").textContent = "已儲存同步設定。";
+  };
+  $("syncBtn").onclick = () => {
+    if (!saveSyncSettingsFromForm()) return;
+    syncChain = 0;
+    syncNow();
+  };
+}
+
+prepareLocal();
+initSyncForm();
 render();
+window.addEventListener("online", () => { syncChain = 0; syncNow(); });
+window.addEventListener("offline", () => {
+  if (syncConfigured()) $("syncStatus").textContent = "離線，稍後同步";
+});
+if (syncConfigured() && navigator.onLine) syncNow();
+else if (syncConfigured()) $("syncStatus").textContent = "離線，稍後同步";
 
 if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
+  let hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (!hadController) { hadController = true; return; }
+    location.reload();
+  });
   navigator.serviceWorker.register("./sw.js").catch(() => {});
 }
 </script>

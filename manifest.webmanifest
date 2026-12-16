@@ -1,7 +1,8 @@
 {
   "name": "防災物資",
   "short_name": "防災物資",
-  "start_url": "./index.html",
+  "start_url": "./",
+  "scope": "./",
   "display": "standalone",
   "background_color": "#f6f4ef",
   "theme_color": "#1f4d3a",
